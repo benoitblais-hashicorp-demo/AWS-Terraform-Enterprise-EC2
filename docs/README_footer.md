@@ -1,0 +1,16 @@
+# External Documentation
+
+* [Terraform Enterprise HVD module for AWS (registry)](https://registry.terraform.io/modules/hashicorp/terraform-enterprise-hvd/aws/latest)
+* [Terraform Enterprise HVD module for AWS (source code)](https://github.com/hashicorp/terraform-aws-terraform-enterprise-hvd)
+* [TFE bootstrap secrets](https://github.com/hashicorp/terraform-aws-terraform-enterprise-hvd/blob/0.5.1/docs/tfe-bootstrap-secrets.md)
+* [Deployment customizations (custom AMI, proxy, private registry, KMS)](https://github.com/hashicorp/terraform-aws-terraform-enterprise-hvd/blob/0.5.1/docs/deployment-customizations.md)
+* [TFE TLS certificate rotation](https://github.com/hashicorp/terraform-aws-terraform-enterprise-hvd/blob/0.5.1/docs/tfe-cert-rotation.md)
+* [TFE version upgrades](https://github.com/hashicorp/terraform-aws-terraform-enterprise-hvd/blob/0.5.1/docs/tfe-version-upgrades.md)
+* [Terraform Enterprise releases](https://developer.hashicorp.com/terraform/enterprise/releases)
+* [Terraform Enterprise operational modes](https://developer.hashicorp.com/terraform/enterprise/flexible-deployments/install/operation-modes)
+* [Create the initial admin user](https://developer.hashicorp.com/terraform/enterprise/deploy/initial-admin-user)
+* [Configure SAML single sign-on](https://developer.hashicorp.com/terraform/enterprise/saml/configuration)
+* [Terraform Enterprise organizations](https://developer.hashicorp.com/terraform/enterprise/users-teams-organizations/organizations)
+* [HCP Terraform dynamic provider credentials for AWS](https://developer.hashicorp.com/terraform/cloud-docs/dynamic-provider-credentials/aws-configuration)
+* [Terraform aws provider](https://registry.terraform.io/providers/hashicorp/aws/latest/docs)
+* [AWS Secrets Manager - create a secret](https://docs.aws.amazon.com/secretsmanager/latest/userguide/create_secret.html)

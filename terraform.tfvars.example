@@ -1,0 +1,67 @@
+# Example values for the Terraform Enterprise (active-active) deployment on AWS.
+#
+# In HCP Terraform, set these values as workspace variables (Terraform variables)
+# instead of committing a `terraform.tfvars` file. Files named `*.tfvars` are ignored by git.
+# Only ARNs are expected here: the secret values themselves live in AWS Secrets Manager.
+
+# --- AWS --- #
+region = "<aws-region>" # e.g. "ca-central-1"
+
+# --- Common --- #
+friendly_name_prefix = "<prod>" # must not contain "tfe"
+common_tags = {
+  App   = "terraform-enterprise"
+  Env   = "<prod>"
+  Owner = "<team-name>"
+}
+
+# --- Bootstrap secrets (AWS Secrets Manager, plaintext secrets) --- #
+tfe_license_secret_arn             = "<arn-of-the-license-secret>"
+tfe_encryption_password_secret_arn = "<arn-of-the-encryption-password-secret>"
+tfe_database_password_secret_arn   = "<arn-of-the-database-password-secret>"
+tfe_redis_password_secret_arn      = "<arn-of-the-redis-password-secret>"
+tfe_tls_cert_secret_arn            = "<arn-of-the-base64-tls-certificate-secret>"
+tfe_tls_privkey_secret_arn         = "<arn-of-the-base64-tls-private-key-secret>"
+tfe_tls_ca_bundle_secret_arn       = "<arn-of-the-base64-tls-ca-bundle-secret>"
+
+# --- Terraform Enterprise --- #
+tfe_fqdn      = "<tfe.example.com>"
+tfe_image_tag = "<v202507-1>" # see https://developer.hashicorp.com/terraform/enterprise/releases
+# tfe_iact_subnets = "<10.0.0.0/8>" # only to retrieve the initial admin token from a browser
+
+# --- Networking (at least two subnets in two different availability zones for each list) --- #
+vpc_id                     = "<vpc-id>"
+lb_is_internal             = true
+lb_subnet_ids              = ["<subnet-a>", "<subnet-b>", "<subnet-c>"]
+ec2_subnet_ids             = ["<subnet-a>", "<subnet-b>", "<subnet-c>"]
+rds_subnet_ids             = ["<subnet-a>", "<subnet-b>", "<subnet-c>"]
+redis_subnet_ids           = ["<subnet-a>", "<subnet-b>", "<subnet-c>"]
+cidr_allow_ingress_tfe_443 = ["<10.0.0.0/8>"]
+# cidr_allow_ingress_ec2_ssh = ["<10.0.0.0/8>"]
+
+# --- DNS (optional) --- #
+create_route53_tfe_dns_record      = true
+route53_tfe_hosted_zone_name       = "<example.com>"
+route53_tfe_hosted_zone_is_private = true # must be false when lb_is_internal is false
+
+# --- Compute --- #
+container_runtime = "docker" # docker with ubuntu, podman with rhel
+ec2_os_distro     = "ubuntu" # ubuntu, rhel, rhel10, al2023 or centos
+# ec2_ami_id        = "<ami-id>" # custom image, its operating system must match ec2_os_distro
+ec2_instance_size = "m7i.xlarge"
+ec2_allow_ssm     = true
+# ec2_ssh_key_pair  = "<key-pair-name>"
+asg_instance_count = 1 # increase to 2 or 3 once Terraform Enterprise is healthy
+asg_max_size       = 3
+
+# --- Database and cache --- #
+rds_aurora_instance_class = "db.r6i.xlarge"
+rds_aurora_replica_count  = 1
+rds_skip_final_snapshot   = false
+redis_node_type           = "cache.m5.large"
+
+# --- Container images (only when mirrored in a private registry) --- #
+# tfe_image_repository_url      = "<account-id>.dkr.ecr.<region>.amazonaws.com"
+# tfe_image_name                = "<repository-name>"
+# tfe_image_repository_username = "AWS"
+# tfe_run_pipeline_image        = "<registry.example.com/tfe-agent:latest>"
