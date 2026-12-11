@@ -12,6 +12,8 @@ The code is the AWS, production counterpart of the local lab tool HAL (`hal terr
 
 The code deploys into an existing VPC. The bootstrap secrets (license, passwords, TLS material) are created by the customer in AWS Secrets Manager, outside of Terraform. Only their ARN is an input.
 
+The code is run locally by the customer with Terraform Community Edition. It does not use HCP Terraform or Terraform Enterprise: no workspace, no workspace variables, no `tfe_*` resource, no `TFC_*` variable and no OIDC dynamic credentials. Do not reintroduce them in the code or in the documentation (except as a generic example of what a customer can do inside TFE once it is deployed).
+
 ## Module and Repository Structure
 
 Organize your Terraform project as follows:
@@ -64,9 +66,9 @@ This file is the customer documentation and is rendered at the top of `README.md
 
 - **Purpose and architecture**: what is deployed, the multi-AZ design, and the role of each AWS service.
 - **Permissions**: the AWS permissions required by the identity running Terraform, including read access to the secrets.
-- **Authentication**: how the `aws` provider authenticates (HCP Terraform dynamic credentials with `TFC_AWS_PROVIDER_AUTH` and `TFC_AWS_RUN_ROLE_ARN`, or sensitive environment variables as a last resort).
+- **Authentication**: how the `aws` provider authenticates from the customer workstation (IAM Identity Center profile, assumed role, or temporary environment variables) and how the local state file is protected (clear-text database and Redis passwords, backup, optional S3 backend).
 - **Prerequisites**: license file, VPC and subnets, FQDN, TLS certificate, outbound connectivity, tools.
-- **Getting Started**, in order: create the Secrets Manager secrets (license, encryption password, database password, Redis password and the three base64-encoded TLS secrets, with the purpose of each), prepare the TLS certificate, set the workspace variables, deploy (one instance first, then scale), verify the installation, create the initial admin user with the IACT token, configure the SSO (SAML given as an example) and create the first organization.
+- **Getting Started**, in order: create the Secrets Manager secrets (license, encryption password, database password, Redis password and the three base64-encoded TLS secrets, with the purpose of each), prepare the TLS certificate, fill in `terraform.tfvars`, deploy with `terraform init`, `plan` and `apply` (one instance first, then scale), verify the installation, then the first connection that the customer does by hand: open the TFE page and create the initial admin user with the IACT token, configure the SSO (SAML given as an example) and create the first organization. Keep these last three steps, they are mandatory for the customer to use TFE.
 - **Configuration Reference**: the settings a customer adapts (TFE version, VM size, VM image and OS, container runtime, container registry, networking, DNS, database and Redis sizes).
 - **Operations**: upgrade, certificate rotation, change of VM size or image.
 - **Manual configurations**: everything that this code does not manage (secrets, DNS when not managed, admin user, SSO and SCIM, organization, backups).
@@ -78,7 +80,7 @@ Whenever a variable is added, removed or renamed, or a default changes, update `
 When editing or creating `docs/README_footer.md`, ensure it contains:
 
 - A top-level heading (`# External Documentation`) as the first line.
-- Links to relevant external documentation used to develop the code (the HVD module and its docs pinned to the module version, Terraform Enterprise releases, initial admin user, SAML configuration, organizations, HCP Terraform dynamic credentials for AWS, `aws` provider and AWS Secrets Manager).
+- Links to relevant external documentation used to develop the code (the HVD module and its docs pinned to the module version, Terraform Enterprise releases, initial admin user, SAML configuration, organizations, AWS CLI IAM Identity Center, Terraform S3 backend and sensitive data in state, `aws` provider and AWS Secrets Manager).
 - Links pinned to the module version (for example `/blob/0.5.1/`) when they point to the module repository. Update them when the module version changes.
 
 ## Code Guidelines
@@ -113,7 +115,8 @@ Refer to `docs/CONTRIBUTING.md` for general coding guidelines. HashiCorp's Terra
 
 - Never commit `.terraform` directories or local state files.
 - Never commit the license, certificates, private keys or `*.tfvars` files with real values.
-- Access secrets securely via workspace variables.
+- Never write a secret in a `.tf` file or in the documentation. Pass secrets through AWS Secrets Manager or environment variables.
+- The local `terraform.tfstate` contains the database and Redis passwords in clear text. Keep it out of git and keep the state-protection guidance in `docs/README_header.md`.
 - Set `sensitive = true` for sensitive variables across all definitions (for example `tfe_image_repository_password`).
 - Never hardcode account IDs, ARNs, VPC or subnet IDs, domain names or credentials in code; provide them via variables or environment variables.
 - Keep the encryption at rest of EBS, RDS, Redis and S3 enabled (module defaults). Do not disable it.
@@ -122,8 +125,9 @@ Refer to `docs/CONTRIBUTING.md` for general coding guidelines. HashiCorp's Terra
 
 ## State Management
 
-- Do NOT configure local state backend blocks or manipulate state manually. State is natively stored and handled remotely in HCP Terraform.
-- Do not use `terraform.tfvars` files in the repository. The values are set in the HCP Terraform workspace.
+- The state is local (`terraform.tfstate`, ignored by git) because the code is run with Terraform Community Edition. Do not declare a `backend` block in the repository: a customer who needs remote state adds its own, as explained in `docs/README_header.md`.
+- Do not manipulate the state manually (`terraform state` commands, edits of the file) unless the user asks for it.
+- Do not commit `terraform.tfvars` files. The customer copies `terraform.tfvars.example` locally.
 
 ## Validation
 
@@ -131,6 +135,6 @@ Before considering a change complete, run from the repository root:
 
 - `terraform fmt -recursive`
 - `terraform init -backend=false` and `terraform validate`
-- `terraform-docs --config .github/terraform-docs/.tfdocs-config.yml .` to regenerate `README.md` (the documentation workflow does it on the pull request)
+- `terraform-docs --config .github/terraform-docs/.tfdocs-config.yml .` to regenerate `README.md`
 
-Do not run `terraform apply` locally.
+Do not run `terraform apply` against a real environment unless the user explicitly asks for it.

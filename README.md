@@ -4,7 +4,7 @@
 Code which deploys a production-grade Terraform Enterprise (TFE) instance on AWS with the `active-active` operational mode, spread across several availability zones.
 It calls the public module [`hashicorp/terraform-enterprise-hvd/aws`](https://registry.terraform.io/modules/hashicorp/terraform-enterprise-hvd/aws/latest), which follows the HashiCorp Validated Designs (HVD), and exposes the settings that usually differ from one customer to another (version, VM size, VM image, networking, DNS, container registry).
 
-The code deploys into an **existing VPC** and expects the **secrets and the TLS certificate to already exist in AWS Secrets Manager**. The [Getting Started](#getting-started) section explains each step, from creating the secrets to configuring the first organization.
+The code is run locally with **Terraform Community Edition** (the `terraform` CLI), without HCP Terraform or Terraform Enterprise. It deploys into an **existing VPC** and expects the **secrets and the TLS certificate to already exist in AWS Secrets Manager**. The [Getting Started](#getting-started) section explains each step, from creating the secrets to the first connection, the single sign-on (SSO) and the first organization.
 
 > **Note:** the internal lab tool HAL deploys a local TFE with containers (PostgreSQL, Redis and an S3 gateway) and a self-signed certificate. This code is the AWS equivalent for a real environment: Aurora PostgreSQL, ElastiCache Redis, Amazon S3, an Auto Scaling group and a load balancer.
 
@@ -52,18 +52,29 @@ The identity that runs Terraform needs permissions to create and manage the reso
 * Amazon Route 53 (only when `create_route53_tfe_dns_record` is `true`).
 * AWS Secrets Manager: read access (`secretsmanager:GetSecretValue`, `secretsmanager:DescribeSecret`) to the seven bootstrap secrets.
 
-Apply the principle of least privilege and scope the permissions to the account and region of the deployment. No permission is required on the secret **values** other than reading them: the secrets are created outside of Terraform, so their values never appear in the Terraform state.
+Apply the principle of least privilege and scope the permissions to the account and region of the deployment. The secrets are created outside of Terraform, which keeps the license, the encryption password and the TLS material out of the code. Terraform only needs their ARN.
+
+> **Warning:** the module reads the database and Redis passwords from Secrets Manager with a data source, so these two values are written **in clear text in the Terraform state file** (`terraform.tfstate`). See [State file](#state-file).
 
 ## Authentication
 
 ### AWS Authentication
 
-The `aws` provider only needs the `region` variable. The credentials are provided by the environment. The recommended method is the HCP Terraform dynamic provider credentials for AWS (OpenID Connect), which avoids storing any access key:
+The `aws` provider only needs the `region` variable. The credentials are the ones of the workstation that runs Terraform. Use the standard AWS credential chain, in this order of preference:
 
-* `TFC_AWS_PROVIDER_AUTH` - set to `true` to enable dynamic credentials.
-* `TFC_AWS_RUN_ROLE_ARN` - ARN of the IAM role that the workspace assumes. Its trust policy must trust the OIDC provider of your HCP Terraform or Terraform Enterprise instance, for this organization, project and workspace.
+* **AWS IAM Identity Center (SSO)**: `aws configure sso`, then `aws sso login --profile <profile>` and `export AWS_PROFILE=<profile>`. The credentials are temporary.
+* **An assumed role**: a profile with `role_arn` and `source_profile` in `~/.aws/config`, selected with `AWS_PROFILE`.
+* **Environment variables** `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` and `AWS_SESSION_TOKEN`, only with temporary credentials.
 
-Do not store long-lived `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY` values in the workspace unless dynamic credentials are impossible. In that case, mark them as sensitive.
+Avoid long-lived access keys. Never write a key in a `.tf` or `.tfvars` file. Check the identity before every run with `aws sts get-caller-identity`.
+
+### State file
+
+Terraform Community Edition stores the state in a local `terraform.tfstate` file. This file contains the database and Redis passwords in clear text, and it is the only record of what was deployed. Therefore:
+
+* Keep it out of version control (`*.tfstate` is already ignored by git) and restrict its access to the administrators.
+* Keep it on an encrypted disk and back it up. Losing it makes the next `apply` try to create everything again.
+* To share the deployment between several administrators, use a remote backend with encryption and locking, such as an S3 bucket with `use_lockfile = true` (Terraform 1.10 or later) and KMS encryption. Add the `backend "s3"` block in `versions.tf` of **your own copy** of the code, then run `terraform init -migrate-state`.
 
 ## Prerequisites
 
@@ -74,10 +85,22 @@ Before using this code, gather the following items:
 * **Outbound access** from the EC2 subnets to `images.releases.hashicorp.com` (TFE image), to AWS APIs (Secrets Manager, S3, EC2) and to the Terraform registries and your VCS provider. Without internet access, mirror the image in a private registry (see [Container images](#container-images)) and bake the dependencies in a custom image.
 * A **fully qualified domain name** for TFE (for example `tfe.example.com`) and, optionally, the Route 53 hosted zone where to create the record.
 * A **TLS certificate** for that FQDN (see [Step 2](#step-2---prepare-the-tls-certificate)).
-* The **AWS CLI** and `openssl` (or PowerShell) on the workstation that creates the secrets.
+* **Terraform** 1.9 or later (Community Edition), the **AWS CLI** and `openssl` (or PowerShell) on the workstation that creates the secrets and runs the code.
+* An **identity-provider administrator** (Microsoft Entra ID, Okta, Keycloak...) who can create a SAML application, for the SSO configuration of [Step 7](#step-7---configure-the-single-sign-on-sso).
 * A way to reach the load balancer. The load balancer is internal by default, so the network of the users, the VCS and the agents must be able to route to it (VPN, Direct Connect, peering).
 
 ## Getting Started
+
+The deployment is done in two phases. The steps 1 to 5 build the infrastructure, and the steps 6 to 8 are the **first connection to the Terraform Enterprise web page**, which the customer must complete by hand:
+
+1. Create the secrets in AWS Secrets Manager.
+2. Prepare the TLS certificate.
+3. Fill in the variables.
+4. Deploy with `terraform init`, `plan` and `apply`.
+5. Verify the installation.
+6. Open the Terraform Enterprise page and create the initial admin user.
+7. Configure the SSO.
+8. Create the first organization.
 
 ### Step 1 - Create the secrets in AWS Secrets Manager
 
@@ -170,17 +193,35 @@ cp tfe_cert.pem tfe_ca_bundle.pem
 
 Never commit the certificate files, the private key or the license to the repository.
 
-### Step 3 - Configure the workspace variables
+### Step 3 - Fill in the variables
 
-In the HCP Terraform workspace that runs this code, set the Terraform variables listed in `terraform.tfvars.example` and the AWS authentication environment variables (see [AWS Authentication](#aws-authentication)). The minimum is the region, the prefix, the network identifiers, the seven secret ARNs, the FQDN and the TFE version.
+Copy the example file and replace every `<placeholder>` with the values of your environment:
 
-The workspace must have a remote execution mode (not local) so that the state is stored by HCP Terraform and not on a workstation.
+```bash
+cp terraform.tfvars.example terraform.tfvars
+```
+
+The minimum is the region, the prefix, the network identifiers, the seven secret ARNs, the FQDN and the TFE version. The file `terraform.tfvars` is ignored by git. It contains no secret value (only ARNs), but keep it out of version control anyway.
+
+Authenticate to AWS (see [AWS Authentication](#aws-authentication)) and check the account:
+
+```bash
+aws sts get-caller-identity
+```
 
 ### Step 4 - Deploy
 
-Start with **one** instance (`asg_instance_count = 1`). The first instance initializes the database schema and the internal Vault. Run the plan, review it, then apply it from HCP Terraform. The creation of Aurora and ElastiCache takes around 15 to 25 minutes.
+Start with **one** instance (`asg_instance_count = 1`). The first instance initializes the database schema and the internal Vault. Run the commands below from the directory of the code and review the plan before the apply:
 
-Once TFE is healthy (Step 5), raise `asg_instance_count` to `2` or `3` and apply again. The Auto Scaling group distributes the new instances in the availability zones of `ec2_subnet_ids`, which gives the active-active, multi-AZ topology. The value cannot exceed `asg_max_size`.
+```bash
+terraform init
+terraform plan -out=tfplan
+terraform apply tfplan
+```
+
+The creation of Aurora and ElastiCache takes around 15 to 25 minutes. When it ends, Terraform prints the outputs `tfe_url` and `lb_dns_name`.
+
+Once TFE is healthy (Step 5), set `asg_instance_count` to `2` or `3` in `terraform.tfvars` and run `terraform plan` then `terraform apply` again. The Auto Scaling group distributes the new instances in the availability zones of `ec2_subnet_ids`, which gives the active-active, multi-AZ topology. The value cannot exceed `asg_max_size`.
 
 ### Step 5 - Verify the installation
 
@@ -200,7 +241,14 @@ sudo docker compose exec tfe tfe-health-check-status
 
 With Podman, use `sudo podman exec -it <container-name> tfe-health-check-status`. The health endpoint also answers from any workstation that reaches the load balancer: `https://<tfe_fqdn>/_health_check` for the versions before 2.0, and `https://<tfe_fqdn>/api/v1/health/readiness` from 2.0.
 
-### Step 6 - Create the initial admin user
+### Step 6 - Open the page and create the initial admin user
+
+At this point the infrastructure is deployed, but nobody can sign in yet: Terraform Enterprise has no user. The customer must open the web page and create the first administrator.
+
+1. Make sure your workstation reaches the load balancer. It is internal by default, so connect to the VPN (or the Direct Connect or peering network) first.
+2. Make sure `tfe_fqdn` resolves to the load balancer: automatic with `create_route53_tfe_dns_record = true` (a private hosted zone is only resolved from inside the network), otherwise create the record yourself.
+3. Open `https://<tfe_fqdn>` in a browser. With a certificate issued by a private or self-signed authority, import that authority in your operating system or browser first, otherwise the browser shows a security warning.
+4. No account exists yet, so you cannot sign in: create the administrator with the initial admin creation token (IACT) as described below.
 
 The first administrator is created with an **initial admin creation token** (IACT), valid for 60 minutes after the application starts. If the window has expired, restart the instance. Retrieve the token from the instance:
 
@@ -223,13 +271,13 @@ curl --header "Content-Type: application/json" --request POST \
   "https://<tfe_fqdn>/admin/initial-admin-user?token=<IACT_TOKEN>"
 ```
 
-Keep this local administrator as a **break-glass account** (store its credentials in your password manager). It lets you sign in if the SSO configuration breaks. It is only possible while no other user exists in TFE.
+This creation is only possible while no other user exists in TFE. Keep this local administrator as a **break-glass account** (store its credentials in your password manager). It lets you sign in if the SSO configuration breaks.
 
-### Step 7 - Configure the single sign-on (SAML)
+### Step 7 - Configure the single sign-on (SSO)
 
-As an example, the SSO is configured with SAML 2.0 by a site administrator, in **Site Admin > SAML** (`https://<tfe_fqdn>/app/admin/saml`).
+The customer must now connect Terraform Enterprise to its identity provider, so that the users sign in with their corporate account instead of local accounts. As an example, the SSO is configured here with SAML 2.0, by a site administrator, in **Site Admin > SAML** (`https://<tfe_fqdn>/app/admin/saml`). The page is reached from the user menu, **Site Admin**, then **SAML**.
 
-First, create a SAML application in your identity provider (Microsoft Entra ID, Okta, Authentik and so on) with these values:
+First, create a SAML application in your identity provider (Microsoft Entra ID, Okta, Keycloak and so on) with these values:
 
 | Identity provider field | Value |
 | ----------------------- | ----- |
@@ -247,7 +295,7 @@ With SCIM provisioning enabled, SAML is only used for authentication and the use
 
 ### Step 8 - Create the first organization
 
-Sign in with an administrator and create the first organization, which holds the teams, projects and workspaces. In the UI, select **Create organization**, then provide a name and the email of the organization. The same operation is available with the API:
+Sign in with an administrator (through the SSO, or with the break-glass account) and create the first organization. An organization is the top-level container of Terraform Enterprise: it holds the teams, the projects, the workspaces and the private registry of a business unit. Nothing can be deployed with Terraform Enterprise until one exists. In the UI, select **Create organization**, then provide a name and the email of the organization. The same operation is available with the API, with a token created in **User Settings > Tokens**:
 
 ```bash
 curl --header "Authorization: Bearer <ADMIN_API_TOKEN>" \
@@ -259,9 +307,9 @@ curl --header "Authorization: Bearer <ADMIN_API_TOKEN>" \
 Next recommended actions:
 
 * Create teams whose names match the `MemberOf` values sent by the identity provider, and assign them permissions.
-* Create a project and a first workspace, and connect your VCS provider.
-* Publish the modules and providers in the private registry.
-* Configure dynamic provider credentials for the clouds you deploy to.
+* In Terraform Enterprise, create a project and a first workspace, and connect your VCS provider.
+* Publish the modules and providers in the private registry of the organization.
+* Configure the credentials (for example dynamic provider credentials) that the Terraform Enterprise workspaces use to reach your clouds.
 
 ## Configuration Reference
 
@@ -326,6 +374,8 @@ The image that executes the runs can be replaced with `tfe_run_pipeline_image`. 
 
 ## Operations
 
+Every change is made by editing `terraform.tfvars`, then running `terraform plan` and `terraform apply` from the same directory and with the same `terraform.tfstate`.
+
 ### Upgrade Terraform Enterprise
 
 During a maintenance window, so that no run is interrupted: drain the nodes with `tfectl node drain --all` from the TFE container, take a snapshot of the Aurora cluster, change `tfe_image_tag`, apply, then terminate the instances one at a time. The Auto Scaling group replaces them with instances that install the new version.
@@ -338,16 +388,21 @@ Update the value of the three TLS secrets in Secrets Manager (the ARN does not c
 
 Change `ec2_instance_size` or `ec2_ami_id`, apply, then terminate the instances one at a time. The Auto Scaling group creates the replacement from the new launch template.
 
+### Destroy the deployment
+
+Run `terraform destroy` from the same directory. With `rds_skip_final_snapshot = false`, a final snapshot of the database is kept. The secrets of Secrets Manager are not managed by this code and must be deleted by hand.
+
 ## Manual Configurations
 
 Some configurations are not managed by this code and must be done manually:
 
 1. **Secrets and certificate**: the seven secrets in AWS Secrets Manager (Steps 1 and 2) and the DNS zone are prerequisites created outside of this code.
 2. **DNS**: when `create_route53_tfe_dns_record` is `false`, create the record of `tfe_fqdn` to the `lb_dns_name` output.
-3. **Initial admin user**: create it with the IACT token (Step 6).
-4. **Single sign-on and SCIM**: configure them in the Site Admin settings and in the identity provider (Step 7).
-5. **First organization, teams, projects and workspaces**: create them in TFE (Step 8). They can then be managed with the `tfe` provider.
-6. **Monitoring and backups**: enable the Aurora backups, monitor the health endpoint and plan the AWS Backup or snapshot policy according to your recovery objectives.
+3. **Access to the page**: the network route to the load balancer and the trust of the certificate authority on the workstations of the users.
+4. **Initial admin user**: create it with the IACT token (Step 6).
+5. **Single sign-on and SCIM**: configure them in the Site Admin settings and in the identity provider (Step 7).
+6. **First organization, teams, projects and workspaces**: create them in Terraform Enterprise (Step 8). They can then be managed with the `tfe` provider.
+7. **State file, monitoring and backups**: back up `terraform.tfstate`, enable the Aurora backups, monitor the health endpoint and plan the AWS Backup or snapshot policy according to your recovery objectives.
 
 ## Documentation
 
@@ -721,7 +776,9 @@ Description: URL to access Terraform Enterprise.
 * [Create the initial admin user](https://developer.hashicorp.com/terraform/enterprise/deploy/initial-admin-user)
 * [Configure SAML single sign-on](https://developer.hashicorp.com/terraform/enterprise/saml/configuration)
 * [Terraform Enterprise organizations](https://developer.hashicorp.com/terraform/enterprise/users-teams-organizations/organizations)
-* [HCP Terraform dynamic provider credentials for AWS](https://developer.hashicorp.com/terraform/cloud-docs/dynamic-provider-credentials/aws-configuration)
+* [AWS CLI - configure IAM Identity Center (SSO)](https://docs.aws.amazon.com/cli/latest/userguide/cli-configure-sso.html)
+* [Terraform S3 backend](https://developer.hashicorp.com/terraform/language/backend/s3)
+* [Terraform - protect sensitive data in the state](https://developer.hashicorp.com/terraform/language/state/sensitive-data)
 * [Terraform aws provider](https://registry.terraform.io/providers/hashicorp/aws/latest/docs)
 * [AWS Secrets Manager - create a secret](https://docs.aws.amazon.com/secretsmanager/latest/userguide/create_secret.html)
 <!-- END_TF_DOCS -->

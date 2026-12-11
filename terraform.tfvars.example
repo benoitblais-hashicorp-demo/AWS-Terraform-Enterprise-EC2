@@ -1,7 +1,8 @@
 # Example values for the Terraform Enterprise (active-active) deployment on AWS.
 #
-# In HCP Terraform, set these values as workspace variables (Terraform variables)
-# instead of committing a `terraform.tfvars` file. Files named `*.tfvars` are ignored by git.
+# Copy this file to `terraform.tfvars` and replace every <placeholder>:
+#   cp terraform.tfvars.example terraform.tfvars
+# Files named `*.tfvars` are ignored by git.
 # Only ARNs are expected here: the secret values themselves live in AWS Secrets Manager.
 
 # --- AWS --- #
