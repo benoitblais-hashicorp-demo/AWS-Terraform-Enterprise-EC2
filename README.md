@@ -1,116 +1,123 @@
-# Terraform Enterprise on AWS (Active-Active) | Quick Start
+<!-- BEGIN_TF_DOCS -->
+# Terraform Enterprise on AWS (Active-Active)
 
-## Description
+Quick-start example to deploy Terraform Enterprise (TFE) infrastructure on AWS with the `active-active` operational mode, spread across several availability zones.
+It calls the public module [`hashicorp/terraform-enterprise-hvd/aws`](https://registry.terraform.io/modules/hashicorp/terraform-enterprise-hvd/aws/latest), which follows the HashiCorp Validated Designs (HVD), and exposes the settings that usually differ from one customer to another (version, VM size, VM image, networking, DNS, container registry).
 
-This repository uses Terraform Community Edition to provision Terraform Enterprise (TFE) infrastructure in an existing AWS VPC. It calls the [HashiCorp Terraform Enterprise AWS HVD module](https://registry.terraform.io/modules/hashicorp/terraform-enterprise-hvd/aws/latest) to deploy EC2 application instances, a Network Load Balancer, Aurora PostgreSQL, ElastiCache Redis, S3, and related AWS resources.
+The code is run locally with **Terraform Community Edition** (the `terraform` CLI), without HCP Terraform or Terraform Enterprise. It deploys into an **existing VPC** and expects the **secrets and the TLS certificate to already exist in AWS Secrets Manager**. The [Getting Started](#getting-started) section explains each step, from creating the secrets to the first connection, the single sign-on (SSO) and the first organization.
 
-The goal is to help you bring up a working TFE environment quickly, understand the main dependencies, complete the first login and workspace run, and identify the operational work remaining before production use.
-
-This example follows the [HashiCorp Validated Designs installation guidance](https://developer.hashicorp.com/validated-designs/terraform/installation-guide/introduction). It is not a guarantee that every deployment configuration meets your organization's production, security, or regulatory requirements. Read the upstream module documentation and review the Terraform plan before deployment.
+> **Note:** the internal lab tool HAL deploys a local TFE with containers (PostgreSQL, Redis and an S3 gateway) and a self-signed certificate. This code is the AWS equivalent for a real environment: Aurora PostgreSQL, ElastiCache Redis, Amazon S3, an Auto Scaling group and a load balancer.
 
 ## Architecture
 
-The code uses an active-active-capable design with stateless TFE application nodes and managed external services. It initially deploys one TFE application node for bootstrap; additional nodes are enabled after initialization. A single node is not highly available.
+This repository uses the [HashiCorp Validated Designs installation guide](https://developer.hashicorp.com/validated-designs/terraform/installation-guide/introduction) as its architectural reference. The diagram below illustrates two application nodes; the HVD reference design recommends three nodes across three availability zones for production resilience. Bootstrap with one node, then scale out after validation. A multi-AZ deployment is not cross-region disaster recovery.
+
 
 ```mermaid
 flowchart TB
-  clients[Users / CLI / VCS webhooks / agents] -->|HTTPS 443| nlb[Internal Network Load Balancer]
-  subgraph aws[Existing AWS VPC - one region]
-    nlb --> a[TFE on EC2 - AZ A]
-    nlb --> b[TFE on EC2 - AZ B]
-    nlb --> c[TFE on EC2 - AZ C]
-    a & b & c --> db[(Aurora PostgreSQL)]
-    a & b & c --> cache[(ElastiCache Redis)]
-    a & b & c --> s3[(Amazon S3)]
-    a & b & c --> secrets[AWS Secrets Manager]
-  end
+    users[Users, VCS and agents] -->|HTTPS 443| lb[Load balancer - multi AZ]
+    subgraph vpc[Existing VPC]
+        lb --> ec2a[TFE EC2 - AZ a]
+        lb --> ec2b[TFE EC2 - AZ b]
+        ec2a --> aurora[(Aurora PostgreSQL - writer and reader in different AZ)]
+        ec2b --> aurora
+        ec2a --> redis[(ElastiCache Redis - multi AZ with failover)]
+        ec2b --> redis
+        ec2a --> s3[(S3 bucket)]
+        ec2b --> s3
+    end
+    sm[AWS Secrets Manager] -.->|bootstrap at boot| ec2a
+    sm -.->|bootstrap at boot| ec2b
 ```
 
-The diagram illustrates the intended multi-zone steady state, not the initial one-node bootstrap. The HVD reference architecture recommends three application nodes across three availability zones for improved resilience. Configure enough subnets and capacity to support the target topology; this repository's minimum input requirements and actual subnet placement must be checked against its Terraform configuration. The application remains single-region, even in active-active mode.
+| Layer | AWS service | High availability |
+| ----- | ----------- | ----------------- |
+| Compute | Auto Scaling group of EC2 instances running the TFE container (Docker or Podman) | Instances are spread across the subnets (availability zones) of `ec2_subnet_ids` |
+| Entry point | Network Load Balancer (internal by default) | Subnets of `lb_subnet_ids` in several availability zones |
+| Database | Aurora PostgreSQL | One writer and `rds_aurora_replica_count` reader(s) in different availability zones |
+| Cache and queue | ElastiCache Redis | Multi-AZ replication group with automatic failover (always enabled by this code) |
+| Object storage | Amazon S3 bucket | Regional service, accessed with the instance profile |
+| Secrets | AWS Secrets Manager | Read by the instances at boot time |
 
-- TFE runs as containers on EC2 (Docker or Podman according to the chosen image/runtime).
-- A layer 4 Network Load Balancer forwards TCP traffic; TLS terminates on the TFE nodes, not the load balancer.
-- Aurora stores application data, S3 stores state and run artifacts, and Redis supports coordination across active application nodes. Do not configure Redis Cluster mode.
-- EC2 application nodes can be replaced, but their shared data and bootstrap secrets must remain available.
-- The load balancer is internal by default; exposing TFE directly to the Internet is not recommended by the HVD.
+The EC2 instances are stateless and immutable: every piece of data lives in Aurora, Redis and S3. Upgrades, certificate rotations and image changes are done by replacing the instances.
 
 ### Main network flows
 
-| Source | Destination | Typical port | Why it is needed |
+| Source | Destination | Typical port | Purpose |
 | --- | --- | --- | --- |
-| Users, Terraform CLI, automation | TFE load balancer | TCP 443 | UI and API |
-| VCS webhook service | TFE load balancer | TCP 443 | Event delivery for VCS-driven runs, when used |
-| TFE application nodes | VCS provider API | TCP 443 | Repository integration |
-| Browser and TFE application | Identity provider | TCP 443 | SAML SSO redirects and metadata access; exact flows depend on the IdP |
-| TFE agents | TFE load balancer | TCP 443 | Agent registration, polling and run communication |
-| TFE agents | TFE endpoint | TCP 7146, conditional | Request forwarding / Hold Your Own Key, only when enabled |
-| Agent hosts / run workers | Cloud APIs, target infrastructure, providers and modules | Depends on target | `terraform init`, plan and apply |
+| Users, Terraform CLI and automation | TFE load balancer | HTTPS 443 | UI and API |
+| VCS webhook service | TFE load balancer | HTTPS 443 | Repository-triggered runs, when configured |
+| TFE nodes | VCS provider and identity provider | HTTPS 443 | VCS APIs and SSO-related communication |
+| User browser | Identity provider | HTTPS 443 | SAML authentication redirects |
+| Terraform agents | TFE endpoint | HTTPS 443 | Agent registration and job communication |
+| Agents / TFE execution environment | Cloud APIs, providers, modules and targets | Depends on target | Terraform runs |
 | TFE nodes | Aurora PostgreSQL | TCP 5432 | Application database |
 | TFE nodes | ElastiCache Redis | TCP 6379, as configured | Shared cache and coordination |
-| TFE nodes | S3, Secrets Manager and other AWS APIs | TCP 443 | Object storage and secret retrieval |
-| TFE nodes | HashiCorp image registry and release services | TCP 443 | Container images and required binaries |
-| TFE / run environment | `registry.terraform.io`, `releases.hashicorp.com` | TCP 443 | Providers, modules and Terraform binaries, as needed |
-| TFE nodes | `reporting.hashicorp.services` | TCP 443 | Automated license usage reporting |
-| TFE nodes | Cost estimation APIs, if enabled | TCP 443 | Cloud pricing data |
-| TFE application nodes | Other TFE application nodes | Configuration-specific | Embedded Vault cluster communication |
+| TFE nodes | S3, Secrets Manager, AWS APIs | HTTPS 443 | Storage and bootstrap |
+| TFE nodes and execution environment | HashiCorp image, release and registry services | HTTPS 443 | Images, binaries, providers and modules |
+| TFE nodes | `reporting.hashicorp.services` | HTTPS 443 | License usage reporting |
+| TFE application nodes | Other TFE application nodes | Configuration-specific | Embedded Vault communication |
 
-This is a logical flow overview, not a complete security-group rule set. Allow only required traffic, and confirm DNS, routing, proxy rules, TLS trust, webhook reachability, and whether each integration is internal or external. An internal load balancer is not automatically reachable by public VCS webhook services. Agents initiate outbound connections to TFE and need separate connectivity to the systems they manage.
-
-Authoritative references: [TFE network requirements](https://developer.hashicorp.com/terraform/enterprise/deploy/configuration/network) and [HVD air-gapped configuration](https://developer.hashicorp.com/validated-designs/terraform/installation-guide/air-gapped-configuration).
+Agent request forwarding may require TCP 7146 when that feature is enabled. These are logical flows, not firewall rules: confirm the [official network requirements](https://developer.hashicorp.com/terraform/enterprise/deploy/configuration/network) and restrict inbound sources. An internal load balancer needs private routing for users, agents and webhook providers.
 
 ## Permissions
 
-### AWS deployment identity
+### AWS Permissions
 
-The Terraform operator needs permissions to create and manage EC2, Auto Scaling, load balancing, VPC security groups, Aurora/RDS, ElastiCache, S3, IAM, and optionally Route 53 and KMS. It also needs the required access to existing Secrets Manager secrets. Scope permissions to the intended AWS account and resources using least privilege.
+The identity that runs Terraform needs permissions to create and manage the resources of the module, on the target account:
 
-### TFE instance role
+* Amazon EC2 (launch template, security groups), Auto Scaling and Elastic Load Balancing.
+* Amazon RDS (Aurora cluster, instances, subnet group, parameter groups).
+* Amazon ElastiCache (replication group, subnet group, parameter group).
+* Amazon S3 (TFE bucket) and, when enabled, AWS KMS.
+* AWS IAM (instance role, instance profile and inline policies).
+* Amazon Route 53 (only when `create_route53_tfe_dns_record` is `true`).
+* AWS Secrets Manager: read access (`secretsmanager:GetSecretValue`, `secretsmanager:DescribeSecret`) to the seven bootstrap secrets.
 
-The module configures an instance role to access the application data services and retrieve bootstrap secrets. Review the generated policies, including any KMS decrypt permissions, against your security requirements.
+Apply the principle of least privilege and scope the permissions to the account and region of the deployment. The secrets are created outside of Terraform, which keeps the license, the encryption password and the TLS material out of the code. Terraform only needs their ARN.
 
-### Bootstrap Terraform state
-
-Use a secure remote backend such as encrypted S3 with locking, or another approved backend. Never commit `terraform.tfstate` to Git. In this module, database and Redis password values read through Terraform data sources may be present in state, even though secrets are created outside Terraform. Restrict state access and include it in your backup plan.
+> **Warning:** the module reads the database and Redis passwords from Secrets Manager with a data source, so these two values are written **in clear text in the Terraform state file** (`terraform.tfstate`). See [State file](#state-file).
 
 ## Authentication
 
-### AWS authentication
+### AWS Authentication
 
-Use temporary credentials, preferably through AWS IAM Identity Center or an assumed role, rather than static access keys in files.
+The `aws` provider only needs the `region` variable. The credentials are the ones of the workstation that runs Terraform. Use the standard AWS credential chain, in this order of preference:
 
-```bash
-aws configure sso
-aws sso login --profile <profile>
-export AWS_PROFILE=<profile>
-aws sts get-caller-identity
-```
+* **AWS IAM Identity Center (SSO)**: `aws configure sso`, then `aws sso login --profile <profile>` and `export AWS_PROFILE=<profile>`. The credentials are temporary.
+* **An assumed role**: a profile with `role_arn` and `source_profile` in `~/.aws/config`, selected with `AWS_PROFILE`.
+* **Environment variables** `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` and `AWS_SESSION_TOKEN`, only with temporary credentials.
 
-### Terraform Enterprise authentication
+Avoid long-lived access keys. Never write a key in a `.tf` or `.tfvars` file. Check the identity before every run with `aws sts get-caller-identity`.
 
-After installation, create the first site administrator with the initial administrator creation token. Corporate SSO is a post-installation configuration step. Use SAML with your identity provider, enable multi-factor authentication through your identity solution, map teams to groups, and test login before disabling any fallback access. Keep an approved emergency-access procedure.
+### State file
 
-See [TFE SAML configuration](https://developer.hashicorp.com/terraform/enterprise/saml/configuration) and [HVD identity integration](https://developer.hashicorp.com/validated-designs/terraform/installation-guide/identity-integration).
+Terraform Community Edition stores the state in a local `terraform.tfstate` file. This file contains the database and Redis passwords in clear text, and it is the only record of what was deployed. Therefore:
+
+* Keep it out of version control (`*.tfstate` is already ignored by git) and restrict its access to the administrators.
+* Keep it on an encrypted disk and back it up. Losing it makes the next `apply` try to create everything again.
+* To share the deployment between several administrators, use a remote backend with encryption and locking, such as an S3 bucket with `use_lockfile = true` (Terraform 1.10 or later) and KMS encryption. Add the `backend "s3"` block in `versions.tf` of **your own copy** of the code, then run `terraform init -migrate-state`.
 
 ## Prerequisites
 
-- A valid Terraform Enterprise `.hclic` license and an approved, supported TFE image version.
-- Terraform Community Edition 1.9 or later, AWS CLI and OpenSSL (or equivalent) on the deployment workstation.
-- An existing VPC and appropriate subnets for the load balancer, EC2, Aurora and Redis. Plan three availability zones for the HVD-recommended active-active target.
-- A reachable TFE DNS name and a trusted TLS certificate and private key, with a DNS Subject Alternative Name matching the hostname. Self-signed certificates are not recommended.
-- Seven AWS Secrets Manager entries created outside Terraform, including the license, encryption password, database and Redis passwords, and TLS materials.
-- Access to the required image registries, HashiCorp services, AWS APIs and chosen VCS/identity integrations, or approved private equivalents.
-- An approved remote state backend, AWS deployment permissions, and a network route from administrators to the internal TFE endpoint.
-- An identity-provider administrator for SSO setup and an operations owner for handover.
+Before using this code, gather the following items:
 
-### Capacity planning
+* A **Terraform Enterprise license file** (`.hclic`) provided by HashiCorp / IBM. It is also used as the password to pull the TFE image from `images.releases.hashicorp.com`.
+* An **existing VPC** with at least two subnets, in two different availability zones, for each of: the load balancer, the EC2 instances, the Aurora database and Redis. Use private subnets, except for the load balancer when `lb_is_internal` is `false`.
+* **Outbound access** from the EC2 subnets to `images.releases.hashicorp.com` (TFE image), to AWS APIs (Secrets Manager, S3, EC2) and to the Terraform registries and your VCS provider. Without internet access, mirror the image in a private registry (see [Container images](#container-images)) and bake the dependencies in a custom image.
+* A **fully qualified domain name** for TFE (for example `tfe.example.com`) and, optionally, the Route 53 hosted zone where to create the record.
+* A **TLS certificate** for that FQDN (see [Step 2](#step-2---prepare-the-tls-certificate)).
+* **Terraform** 1.9 or later (Community Edition), the **AWS CLI** and `openssl` (or PowerShell) on the workstation that creates the secrets and runs the code.
+* An **identity-provider administrator** (Microsoft Entra ID, Okta, Keycloak...) who can create a SAML application, for the SSO configuration of [Step 7](#step-7---configure-the-single-sign-on-sso).
+* A way to reach the load balancer. The load balancer is internal by default, so the network of the users, the VCS and the agents must be able to route to it (VPN, Direct Connect, peering).
 
-The HVD VM reference sizing lists `m7i.2xlarge` (8 vCPU / 32 GiB) as the default AWS application node, `m7i.4xlarge` for scaled capacity, and EBS gp3 with at least 3,000 IOPS. Avoid burstable T-family instances and size for actual workspace concurrency. If this repository uses a smaller default such as `m7i.xlarge`, treat that as an example configuration, not the HVD production sizing recommendation. Validate the deployed module inputs and conduct load testing before production.
+### Validated Design sizing considerations
 
-See [HVD VM deployment sizing](https://developer.hashicorp.com/validated-designs/terraform/installation-guide/deployment-vm-container).
+The HVD reference sizing recommends `m7i.2xlarge` (8 vCPU / 32 GiB) as a baseline application node and `m7i.4xlarge` for greater capacity, rather than burstable T-family instances. The defaults in this example may be smaller: verify the actual instance size, disk performance, number of availability zones and workload concurrency before production use. Use trusted TLS certificates rather than self-signed certificates.
 
 ## Getting Started
 
-The deployment is done in two phases. Plan to retrieve the initial administrator creation token within 60 minutes of installation, as described in the HVD. The steps 1 to 5 build the infrastructure, and the steps 6 to 8 are the **first connection to the Terraform Enterprise web page**, which the customer must complete by hand:
+The deployment is done in two phases. The steps 1 to 5 build the infrastructure, and the steps 6 to 8 are the **first connection to the Terraform Enterprise web page**, which the customer must complete by hand:
 
 1. Create the secrets in AWS Secrets Manager.
 2. Prepare the TLS certificate.
@@ -312,7 +319,7 @@ With SCIM provisioning enabled, SAML is only used for authentication and the use
 
 > **Note:** the HAL lab tool shows a working example of this configuration with Authentik (`hal tf saml enable`): attributes `Username` and `MemberOf`, and teams pre-created with names matching the groups.
 
-### Step 8 - Create the first organization and validate a workspace
+### Step 8 - Create the first organization
 
 Sign in with an administrator (through the SSO, or with the break-glass account) and create the first organization. An organization is the top-level container of Terraform Enterprise: it holds the teams, the projects, the workspaces and the private registry of a business unit. Nothing can be deployed with Terraform Enterprise until one exists. In the UI, select **Create organization**, then provide a name and the email of the organization. The same operation is available with the API, with a token created in **User Settings > Tokens**:
 
@@ -330,55 +337,489 @@ Next recommended actions:
 * Publish the modules and providers in the private registry of the organization.
 * Configure the credentials (for example dynamic provider credentials) that the Terraform Enterprise workspaces use to reach your clouds.
 
-### Step 9 - Validate the first run and scale out
-
-Create a small test workspace with a supported Terraform version, credentials and a VCS, CLI or API workflow. Confirm a plan, an apply (where appropriate), state availability and run history. If using remote agents, test an agent pool separately.
-
-After the initial TFE node is healthy, increase `asg_instance_count` within `asg_max_size` and apply again. For the HVD reference topology, target at least three nodes in three availability zones, then confirm the load balancer's health checks and actual instance distribution. Review all supporting service failover settings before claiming high availability.
-
-
 ## Configuration Reference
 
-Review the [upstream AWS HVD module inputs and outputs](https://registry.terraform.io/modules/hashicorp/terraform-enterprise-hvd/aws/latest) and the variables in this repository before applying. Common settings include:
+The variables below are the ones customers usually adapt. The complete list, with types and defaults, is in the generated documentation at the end of this page.
 
-| Input | Purpose |
-| --- | --- |
-| `region`, `vpc_id`, `ec2_subnet_ids`, `lb_subnet_ids`, `rds_subnet_ids`, `redis_subnet_ids` | Region and existing network placement |
-| `tfe_fqdn`, `tfe_image_tag` | TFE hostname and version |
-| `tfe_*_secret_arn` | Seven bootstrap secret references |
-| `asg_instance_count`, `asg_max_size` | Application node count and scaling limit |
-| `ec2_instance_size`, `ec2_ami_id`, `container_runtime` | Compute image, sizing and runtime |
-| `lb_is_internal`, `cidr_allow_ingress_tfe_443` | Network exposure and allowed source ranges |
-| `create_route53_tfe_dns_record` | Optional DNS record creation |
-| `rds_aurora_instance_class`, `redis_node_type` | Database and cache capacity |
+### Terraform Enterprise version
 
-Check the exact defaults in your Terraform files and selected module version. In particular, restrict any permissive ingress CIDR before applying. For detailed descriptions, use the upstream module documentation rather than duplicating generated Terraform input/output tables here.
+| Variable | Default | Description |
+| -------- | ------- | ----------- |
+| `tfe_image_tag` | none (required) | Version of TFE to deploy. Both calendar tags (`v202507-1`) and semantic tags (`2.0.5`) are accepted. Choose it on the HashiCorp releases page. |
+
+### Virtual machines
+
+| Variable | Default | Description |
+| -------- | ------- | ----------- |
+| `ec2_instance_size` | `m7i.xlarge` | EC2 instance type. Increase it to run more concurrent runs. |
+| `ec2_os_distro` | `ubuntu` | `ubuntu`, `rhel` (RHEL 9), `rhel10`, `al2023` or `centos`. |
+| `container_runtime` | `docker` | `docker` (recommended with `ubuntu`) or `podman` (recommended with `rhel`). `al2023` only supports `docker`. |
+| `ec2_ami_id` | `null` | Custom AMI. When `null`, the latest marketplace image of `ec2_os_distro` is used. |
+| `asg_instance_count` | `1` | Number of instances. Use `2` or more for the active-active topology. |
+| `asg_max_size` | `3` | Maximum size of the Auto Scaling group. |
+| `ec2_allow_ssm` | `false` | Attach the SSM policy for shell access without SSH. |
+| `ec2_ssh_key_pair` | `null` | Existing key pair for SSH access. |
+| `cidr_allow_ingress_ec2_ssh` | `null` | CIDR ranges allowed to connect with SSH. |
+
+#### Custom VM image
+
+Many customers must use a hardened image that comes from their own catalog. Set `ec2_ami_id` to that image and make `ec2_os_distro` match its operating system, otherwise the boot script uses the wrong package manager. The image must:
+
+* Be a Linux image of one of the supported distributions, with cloud-init enabled, since the TFE installation is done by the instance user data.
+* Contain, or be able to install at boot, the AWS CLI, `unzip` and the container runtime selected by `container_runtime`. Without internet access to the package repositories, bake them into the image (for example with Packer).
+* Allow the instance role to reach AWS Secrets Manager and Amazon S3, directly or through VPC endpoints.
+* For `centos`, an AMI ID is mandatory.
+
+The image is an input of the launch template. To roll out a new image, apply the change then replace the instances one at a time.
+
+#### Container images
+
+By default the TFE image comes from `images.releases.hashicorp.com`, authenticated with the license. In a restricted network, mirror it and set `tfe_image_repository_url`, `tfe_image_name`, `tfe_image_repository_username` and, if needed, `tfe_image_repository_password` (sensitive). With Amazon ECR, use the registry URI, the repository name, the username `AWS` and leave the password `null` so that the instance profile is used.
+
+The image that executes the runs can be replaced with `tfe_run_pipeline_image`. The registry that hosts it must allow anonymous pulls.
+
+### Network and access
+
+| Variable | Default | Description |
+| -------- | ------- | ----------- |
+| `lb_is_internal` | `true` | Internal (recommended) or internet-facing load balancer. |
+| `cidr_allow_ingress_tfe_443` | `["0.0.0.0/0"]` | CIDR ranges allowed to reach TFE over HTTPS. Restrict it to the users, the VCS and the agents. |
+| `create_route53_tfe_dns_record` | `false` | Create the Route 53 alias record of `tfe_fqdn`. |
+| `route53_tfe_hosted_zone_name` | `null` | Hosted zone of the record. |
+| `route53_tfe_hosted_zone_is_private` | `true` | Must be `true` for an internal load balancer and `false` otherwise. |
+| `tfe_iact_subnets` | `null` | CIDR ranges allowed to retrieve the initial admin token from a browser. |
+
+### Database and cache
+
+| Variable | Default | Description |
+| -------- | ------- | ----------- |
+| `rds_aurora_instance_class` | `db.r6i.xlarge` | Instance class of the Aurora instances. |
+| `rds_aurora_replica_count` | `1` | Number of readers. Keep at least `1` for a database failover. |
+| `rds_skip_final_snapshot` | `false` | Keep `false` so that a snapshot is taken before the cluster is destroyed. |
+| `redis_node_type` | `cache.m5.large` | ElastiCache node type. |
 
 ## Remaining Activities: Operational Readiness
 
-A healthy installation and successful first workspace run prove that the basic platform works. They do not establish production readiness or compliance. The following items require separate implementation, testing and ownership.
+Completing the first organization and a successful workspace run proves basic functionality, not production readiness. Assign owners and complete the following activities according to your organization's requirements. For detailed procedures, see the [Terraform Administration Guide](https://developer.hashicorp.com/validated-designs/terraform/administration-guide/introduction).
 
-- [ ] **Identity and governance:** Corporate SSO and MFA, team roles, least-privilege permissions, break-glass access, project/workspace conventions, policy controls and secure cloud authentication (prefer workload identity over long-lived credentials).
-- [ ] **Monitoring and alerting:** Enable and collect TFE metrics (`TFE_METRICS_ENABLE=true` unless already enabled by your chosen module), scrape each application node, monitor load balancer, EC2, Aurora, Redis, S3 and agent health, and assign alert owners. The HVD describes HTTPS metrics on port 9091. Validate collection settings in the deployed module.
-- [ ] **Logging and audit:** Configure centralized TFE application and audit logs, host/cloud logs and agent logs. The HVD module does not enable log forwarding by default; consider CloudWatch and S3, with defined retention and access controls.
-- [ ] **Backups and recovery:** Define recovery time and recovery point objectives; protect Aurora, S3, deployment state, secrets and configuration; use cloud-native backups and regularly test restoration. The TFE Backup API is primarily intended for migrations between operational modes, not routine cloud backups.
-- [ ] **Availability and disaster recovery:** Test application node replacement and AZ failure behavior. Active-active within one AWS region does not provide cross-region disaster recovery; plan a separate recovery architecture if required.
-- [ ] **Security hardening:** Review OS CIS baselines, patching, security groups, TLS renewal, KMS, secret lifecycle, audit trails, and restrictions preventing Terraform runs from accessing EC2 instance metadata.
-- [ ] **Capacity and lifecycle:** Load-test representative workspaces, validate concurrency and run-worker capacity, document TFE and agent upgrades, and establish a tested change/rollback process.
-- [ ] **Operations and support:** Define platform owners, incident procedures, escalation, authorized support contacts, licensing/usage reporting, costs, and periodic operational reviews.
+- [ ] **Identity and governance:** SSO, multi-factor authentication, team permissions, emergency access, workspace conventions and secure cloud credentials.
+- [ ] **Monitoring and alerting:** Enable TFE application metrics, monitor every application node, run queues, agent health, EC2, Aurora, Redis and load balancer health. Define alerts and incident ownership.
+- [ ] **Logging and audit:** Centralize TFE application and audit logs, infrastructure logs and agent logs; define retention and access controls.
+- [ ] **Backups and restore:** Protect Aurora, S3, Terraform bootstrap state, configuration and required secrets. Define recovery objectives and test restoration. The TFE Backup API is not a replacement for routine cloud-native backups.
+- [ ] **Availability and disaster recovery:** Verify multi-AZ operation and failover. Plan cross-region recovery separately if required.
+- [ ] **Security:** Review security groups, IAM, TLS rotation, patching, vulnerability management and isolation of EC2 instance metadata from Terraform runs.
+- [ ] **Lifecycle and capacity:** Validate sizing, run concurrency, upgrades, agent maintenance and rollback procedures.
+- [ ] **Operations:** Establish ownership, support contacts, licensing and usage reporting, cost monitoring and incident procedures.
 
-Use the official guides for implementation details:
+Reference: [HashiCorp Validated Designs installation guide](https://developer.hashicorp.com/validated-designs/terraform/installation-guide/introduction).
 
-- [HVD Observability setup](https://developer.hashicorp.com/validated-designs/terraform/installation-guide/observability-setup)
-- [HVD Backup and restore initial setup](https://developer.hashicorp.com/validated-designs/terraform/installation-guide/backup-and-restore-initial-setup)
-- [HVD Disaster recovery initial setup](https://developer.hashicorp.com/validated-designs/terraform/installation-guide/disaster-recovery-initial-setup)
-- [HVD Security hardening](https://developer.hashicorp.com/validated-designs/terraform/installation-guide/security-hardening)
-- [HVD Administration Guide](https://developer.hashicorp.com/validated-designs/terraform/administration-guide/introduction)
+## Ongoing Infrastructure Changes
 
-## Ongoing changes and cleanup
+Every change is made by editing `terraform.tfvars`, then running `terraform plan` and `terraform apply` from the same directory and with the same `terraform.tfstate`.
 
-Make infrastructure changes through Terraform with the same protected state. Follow the [upstream module procedures](https://registry.terraform.io/modules/hashicorp/terraform-enterprise-hvd/aws/latest) for version upgrades, TLS certificate rotation and node replacement; these may require planned instance recycling and downtime safeguards beyond `terraform apply`. For deletion, review retention, final snapshots, S3 data, and externally created secrets before running `terraform destroy`.
+### Upgrade Terraform Enterprise
 
-## Scope
+During a maintenance window, so that no run is interrupted: drain the nodes with `tfectl node drain --all` from the TFE container, take a snapshot of the Aurora cluster, change `tfe_image_tag`, apply, then terminate the instances one at a time. The Auto Scaling group replaces them with instances that install the new version.
 
-This is a quick-start example built on a HashiCorp-maintained module, not a certification of any particular environment. The validated design is the authoritative architecture guidance; the selected module version, local configuration, customer security controls and operating procedures determine the deployed outcome.
+### Rotate the TLS certificate
+
+Update the value of the three TLS secrets in Secrets Manager (the ARN does not change), then terminate the instances one at a time so that the replacement instances read the new values.
+
+### Change the VM size or image
+
+Change `ec2_instance_size` or `ec2_ami_id`, apply, then terminate the instances one at a time. The Auto Scaling group creates the replacement from the new launch template.
+
+### Destroy the deployment
+
+Run `terraform destroy` from the same directory. With `rds_skip_final_snapshot = false`, a final snapshot of the database is kept. The secrets of Secrets Manager are not managed by this code and must be deleted by hand.
+
+## Manual Configurations
+
+Some configurations are not managed by this code and must be done manually:
+
+1. **Secrets and certificate**: the seven secrets in AWS Secrets Manager (Steps 1 and 2) and the DNS zone are prerequisites created outside of this code.
+2. **DNS**: when `create_route53_tfe_dns_record` is `false`, create the record of `tfe_fqdn` to the `lb_dns_name` output.
+3. **Access to the page**: the network route to the load balancer and the trust of the certificate authority on the workstations of the users.
+4. **Initial admin user**: create it with the IACT token (Step 6).
+5. **Single sign-on and SCIM**: configure them in the Site Admin settings and in the identity provider (Step 7).
+6. **First organization, teams, projects and workspaces**: create them in Terraform Enterprise (Step 8). They can then be managed with the `tfe` provider.
+7. **State file, monitoring and backups**: back up `terraform.tfstate`, enable the Aurora backups, monitor the health endpoint and plan the AWS Backup or snapshot policy according to your recovery objectives.
+
+## Documentation
+
+## Requirements
+
+The following requirements are needed by this module:
+
+- <a name="requirement_terraform"></a> [terraform](#requirement\_terraform) (>= 1.9.0)
+
+- <a name="requirement_aws"></a> [aws](#requirement\_aws) (~> 5.100)
+
+## Modules
+
+The following Modules are called:
+
+### <a name="module_terraform_enterprise"></a> [terraform\_enterprise](#module\_terraform\_enterprise)
+
+Source: hashicorp/terraform-enterprise-hvd/aws
+
+Version: ~> 0.5.1
+
+## Required Inputs
+
+The following input variables are required:
+
+### <a name="input_ec2_subnet_ids"></a> [ec2\_subnet\_ids](#input\_ec2\_subnet\_ids)
+
+Description: (Required) Private subnet IDs where the Terraform Enterprise EC2 instances are launched. Provide at least two subnets located in different availability zones.
+
+Type: `list(string)`
+
+### <a name="input_friendly_name_prefix"></a> [friendly\_name\_prefix](#input\_friendly\_name\_prefix)
+
+Description: (Required) Prefix used to name every AWS resource of the deployment (e.g. `prod`). It must not contain the string `tfe`.
+
+Type: `string`
+
+### <a name="input_lb_subnet_ids"></a> [lb\_subnet\_ids](#input\_lb\_subnet\_ids)
+
+Description: (Required) Subnet IDs of the load balancer. Use private subnets when `lb_is_internal` is `true`, public subnets otherwise. Provide at least two subnets located in different availability zones.
+
+Type: `list(string)`
+
+### <a name="input_rds_subnet_ids"></a> [rds\_subnet\_ids](#input\_rds\_subnet\_ids)
+
+Description: (Required) Private subnet IDs of the Aurora PostgreSQL subnet group. Provide at least two subnets located in different availability zones.
+
+Type: `list(string)`
+
+### <a name="input_redis_subnet_ids"></a> [redis\_subnet\_ids](#input\_redis\_subnet\_ids)
+
+Description: (Required) Private subnet IDs of the ElastiCache Redis subnet group. Provide at least two subnets located in different availability zones.
+
+Type: `list(string)`
+
+### <a name="input_region"></a> [region](#input\_region)
+
+Description: (Required) AWS region where Terraform Enterprise is deployed (e.g. `ca-central-1`).
+
+Type: `string`
+
+### <a name="input_tfe_database_password_secret_arn"></a> [tfe\_database\_password\_secret\_arn](#input\_tfe\_database\_password\_secret\_arn)
+
+Description: (Required) ARN of the AWS Secrets Manager plaintext secret holding the Aurora PostgreSQL master password (8 to 128 characters, without `@`, `"` or `/`).
+
+Type: `string`
+
+### <a name="input_tfe_encryption_password_secret_arn"></a> [tfe\_encryption\_password\_secret\_arn](#input\_tfe\_encryption\_password\_secret\_arn)
+
+Description: (Required) ARN of the AWS Secrets Manager plaintext secret holding the Terraform Enterprise encryption password. It protects the unseal key and root token of the internal Vault. Losing it makes the encrypted data unrecoverable.
+
+Type: `string`
+
+### <a name="input_tfe_fqdn"></a> [tfe\_fqdn](#input\_tfe\_fqdn)
+
+Description: (Required) Fully qualified domain name of Terraform Enterprise (e.g. `tfe.example.com`). It must match the TLS certificate and resolve to the load balancer.
+
+Type: `string`
+
+### <a name="input_tfe_image_tag"></a> [tfe\_image\_tag](#input\_tfe\_image\_tag)
+
+Description: (Required) Tag of the Terraform Enterprise container image (e.g. `v202507-1` or `2.0.5`). See the Terraform Enterprise releases page for the available versions.
+
+Type: `string`
+
+### <a name="input_tfe_license_secret_arn"></a> [tfe\_license\_secret\_arn](#input\_tfe\_license\_secret\_arn)
+
+Description: (Required) ARN of the AWS Secrets Manager plaintext secret holding the raw content of the Terraform Enterprise license file (`.hclic`).
+
+Type: `string`
+
+### <a name="input_tfe_redis_password_secret_arn"></a> [tfe\_redis\_password\_secret\_arn](#input\_tfe\_redis\_password\_secret\_arn)
+
+Description: (Required) ARN of the AWS Secrets Manager plaintext secret holding the Redis authentication password (16 to 128 characters, without `@`, `"` or `/`).
+
+Type: `string`
+
+### <a name="input_tfe_tls_ca_bundle_secret_arn"></a> [tfe\_tls\_ca\_bundle\_secret\_arn](#input\_tfe\_tls\_ca\_bundle\_secret\_arn)
+
+Description: (Required) ARN of the AWS Secrets Manager plaintext secret holding the base64-encoded PEM CA bundle that signed the Terraform Enterprise certificate (and the CA of the systems it calls, such as the VCS).
+
+Type: `string`
+
+### <a name="input_tfe_tls_cert_secret_arn"></a> [tfe\_tls\_cert\_secret\_arn](#input\_tfe\_tls\_cert\_secret\_arn)
+
+Description: (Required) ARN of the AWS Secrets Manager plaintext secret holding the base64-encoded PEM TLS certificate (full chain) of `tfe_fqdn`.
+
+Type: `string`
+
+### <a name="input_tfe_tls_privkey_secret_arn"></a> [tfe\_tls\_privkey\_secret\_arn](#input\_tfe\_tls\_privkey\_secret\_arn)
+
+Description: (Required) ARN of the AWS Secrets Manager plaintext secret holding the base64-encoded PEM private key of the TLS certificate (not password protected).
+
+Type: `string`
+
+### <a name="input_vpc_id"></a> [vpc\_id](#input\_vpc\_id)
+
+Description: (Required) ID of the existing VPC where Terraform Enterprise is deployed.
+
+Type: `string`
+
+## Optional Inputs
+
+The following input variables are optional (have default values):
+
+### <a name="input_asg_instance_count"></a> [asg\_instance\_count](#input\_asg\_instance\_count)
+
+Description: (Optional) Desired number of Terraform Enterprise EC2 instances. Start with `1` for the first installation (database initialization), then increase to `2` or more once Terraform Enterprise is healthy so that the instances are spread across the availability zones of `ec2_subnet_ids`.
+
+Type: `number`
+
+Default: `1`
+
+### <a name="input_asg_max_size"></a> [asg\_max\_size](#input\_asg\_max\_size)
+
+Description: (Optional) Maximum number of Terraform Enterprise EC2 instances in the autoscaling group.
+
+Type: `number`
+
+Default: `3`
+
+### <a name="input_cidr_allow_ingress_ec2_ssh"></a> [cidr\_allow\_ingress\_ec2\_ssh](#input\_cidr\_allow\_ingress\_ec2\_ssh)
+
+Description: (Optional) CIDR ranges allowed to connect with SSH (TCP/22) to the EC2 instances. Leave `null` to block SSH and use `ec2_allow_ssm` instead.
+
+Type: `list(string)`
+
+Default: `null`
+
+### <a name="input_cidr_allow_ingress_tfe_443"></a> [cidr\_allow\_ingress\_tfe\_443](#input\_cidr\_allow\_ingress\_tfe\_443)
+
+Description: (Optional) CIDR ranges allowed to reach Terraform Enterprise over HTTPS (TCP/443): users, VCS provider, agents. The default allows everything; restrict it in production.
+
+Type: `list(string)`
+
+Default:
+
+```json
+[
+  "0.0.0.0/0"
+]
+```
+
+### <a name="input_common_tags"></a> [common\_tags](#input\_common\_tags)
+
+Description: (Optional) Tags applied to every taggable AWS resource.
+
+Type: `map(string)`
+
+Default: `{}`
+
+### <a name="input_container_runtime"></a> [container\_runtime](#input\_container\_runtime)
+
+Description: (Optional) Container runtime used to run Terraform Enterprise: `docker` or `podman`. `podman` is recommended with `rhel`, `docker` with `ubuntu`.
+
+Type: `string`
+
+Default: `"docker"`
+
+### <a name="input_create_route53_tfe_dns_record"></a> [create\_route53\_tfe\_dns\_record](#input\_create\_route53\_tfe\_dns\_record)
+
+Description: (Optional) Whether to create the Route 53 alias record of `tfe_fqdn` pointing to the load balancer. Requires `route53_tfe_hosted_zone_name`.
+
+Type: `bool`
+
+Default: `false`
+
+### <a name="input_ec2_allow_ssm"></a> [ec2\_allow\_ssm](#input\_ec2\_allow\_ssm)
+
+Description: (Optional) Whether to attach the `AmazonSSMManagedInstanceCore` policy to the instances to allow shell access with AWS Systems Manager Session Manager.
+
+Type: `bool`
+
+Default: `false`
+
+### <a name="input_ec2_ami_id"></a> [ec2\_ami\_id](#input\_ec2\_ami\_id)
+
+Description: (Optional) ID of a custom AMI (e.g. hardened image of your organization) used instead of the default marketplace image of `ec2_os_distro`. The AMI operating system must match `ec2_os_distro`. Leave `null` to use the default image.
+
+Type: `string`
+
+Default: `null`
+
+### <a name="input_ec2_instance_size"></a> [ec2\_instance\_size](#input\_ec2\_instance\_size)
+
+Description: (Optional) EC2 instance type of the Terraform Enterprise nodes.
+
+Type: `string`
+
+Default: `"m7i.xlarge"`
+
+### <a name="input_ec2_os_distro"></a> [ec2\_os\_distro](#input\_ec2\_os\_distro)
+
+Description: (Optional) Operating system of the EC2 instances: `ubuntu`, `rhel` (RHEL 9), `rhel10`, `al2023` or `centos`. `centos` requires `ec2_ami_id`.
+
+Type: `string`
+
+Default: `"ubuntu"`
+
+### <a name="input_ec2_ssh_key_pair"></a> [ec2\_ssh\_key\_pair](#input\_ec2\_ssh\_key\_pair)
+
+Description: (Optional) Name of an existing EC2 key pair attached to the instances for SSH access. Leave `null` to disable SSH key access.
+
+Type: `string`
+
+Default: `null`
+
+### <a name="input_lb_is_internal"></a> [lb\_is\_internal](#input\_lb\_is\_internal)
+
+Description: (Optional) Whether the load balancer is internal (private, recommended) or internet-facing. When `true`, `lb_subnet_ids` must be private subnets.
+
+Type: `bool`
+
+Default: `true`
+
+### <a name="input_rds_aurora_instance_class"></a> [rds\_aurora\_instance\_class](#input\_rds\_aurora\_instance\_class)
+
+Description: (Optional) Instance class of the Aurora PostgreSQL instances.
+
+Type: `string`
+
+Default: `"db.r6i.xlarge"`
+
+### <a name="input_rds_aurora_replica_count"></a> [rds\_aurora\_replica\_count](#input\_rds\_aurora\_replica\_count)
+
+Description: (Optional) Number of Aurora reader instances in addition to the writer. Keep at least `1` for a database failover across availability zones.
+
+Type: `number`
+
+Default: `1`
+
+### <a name="input_rds_skip_final_snapshot"></a> [rds\_skip\_final\_snapshot](#input\_rds\_skip\_final\_snapshot)
+
+Description: (Optional) Whether to skip the final database snapshot when the Aurora cluster is destroyed. Keep `false` in production.
+
+Type: `bool`
+
+Default: `false`
+
+### <a name="input_redis_node_type"></a> [redis\_node\_type](#input\_redis\_node\_type)
+
+Description: (Optional) ElastiCache node type of the Redis replication group.
+
+Type: `string`
+
+Default: `"cache.m5.large"`
+
+### <a name="input_route53_tfe_hosted_zone_is_private"></a> [route53\_tfe\_hosted\_zone\_is\_private](#input\_route53\_tfe\_hosted\_zone\_is\_private)
+
+Description: (Optional) Whether `route53_tfe_hosted_zone_name` is a private hosted zone. It must be `true` when `lb_is_internal` is `true` and `false` otherwise.
+
+Type: `bool`
+
+Default: `true`
+
+### <a name="input_route53_tfe_hosted_zone_name"></a> [route53\_tfe\_hosted\_zone\_name](#input\_route53\_tfe\_hosted\_zone\_name)
+
+Description: (Optional) Name of the Route 53 hosted zone (e.g. `example.com`) where the `tfe_fqdn` record is created. Required when `create_route53_tfe_dns_record` is `true`.
+
+Type: `string`
+
+Default: `null`
+
+### <a name="input_tfe_iact_subnets"></a> [tfe\_iact\_subnets](#input\_tfe\_iact\_subnets)
+
+Description: (Optional) Comma-separated CIDR ranges (e.g. `10.0.0.0/8`) allowed to retrieve the initial admin creation token (IACT) through the browser or the API. Leave `null` to retrieve it only from the instance shell.
+
+Type: `string`
+
+Default: `null`
+
+### <a name="input_tfe_image_name"></a> [tfe\_image\_name](#input\_tfe\_image\_name)
+
+Description: (Optional) Name of the Terraform Enterprise container image. Change it only when the image is mirrored in a private registry.
+
+Type: `string`
+
+Default: `"hashicorp/terraform-enterprise"`
+
+### <a name="input_tfe_image_repository_password"></a> [tfe\_image\_repository\_password](#input\_tfe\_image\_repository\_password)
+
+Description: (Optional) Password of the private container registry. Leave `null` with the default HashiCorp registry (the license is used) or with Amazon ECR (the instance profile is used).
+
+Type: `string`
+
+Default: `null`
+
+### <a name="input_tfe_image_repository_url"></a> [tfe\_image\_repository\_url](#input\_tfe\_image\_repository\_url)
+
+Description: (Optional) Hostname of the container registry hosting the Terraform Enterprise image. Change it only when the image is mirrored in a private registry such as Amazon ECR.
+
+Type: `string`
+
+Default: `"images.releases.hashicorp.com"`
+
+### <a name="input_tfe_image_repository_username"></a> [tfe\_image\_repository\_username](#input\_tfe\_image\_repository\_username)
+
+Description: (Optional) Username of the container registry. It must be `terraform` with the default HashiCorp registry and `AWS` with Amazon ECR.
+
+Type: `string`
+
+Default: `"terraform"`
+
+### <a name="input_tfe_run_pipeline_image"></a> [tfe\_run\_pipeline\_image](#input\_tfe\_run\_pipeline\_image)
+
+Description: (Optional) Fully qualified image of the agent container that executes Terraform runs (e.g. `registry.example.com/tfe-agent:latest`). The registry must allow anonymous pulls. Leave `null` to use the default image.
+
+Type: `string`
+
+Default: `null`
+
+## Resources
+
+No resources.
+
+## Outputs
+
+The following outputs are exported:
+
+### <a name="output_lb_dns_name"></a> [lb\_dns\_name](#output\_lb\_dns\_name)
+
+Description: DNS name of the load balancer. Create a CNAME or alias record from `tfe_fqdn` to this value when `create_route53_tfe_dns_record` is `false`.
+
+### <a name="output_rds_aurora_cluster_endpoint"></a> [rds\_aurora\_cluster\_endpoint](#output\_rds\_aurora\_cluster\_endpoint)
+
+Description: Endpoint of the Aurora PostgreSQL cluster used by Terraform Enterprise.
+
+### <a name="output_s3_bucket_name"></a> [s3\_bucket\_name](#output\_s3\_bucket\_name)
+
+Description: Name of the S3 bucket used by Terraform Enterprise as object storage.
+
+### <a name="output_tfe_create_initial_admin_user_url"></a> [tfe\_create\_initial\_admin\_user\_url](#output\_tfe\_create\_initial\_admin\_user\_url)
+
+Description: URL pattern used to create the initial admin user. Replace `<IACT_TOKEN>` with the initial admin creation token.
+
+### <a name="output_tfe_url"></a> [tfe\_url](#output\_tfe\_url)
+
+Description: URL to access Terraform Enterprise.
+
+<!-- markdownlint-enable -->
+# External Documentation
+
+* [Terraform Enterprise HVD module for AWS (registry)](https://registry.terraform.io/modules/hashicorp/terraform-enterprise-hvd/aws/latest)
+* [Terraform Enterprise HVD module for AWS (source code)](https://github.com/hashicorp/terraform-aws-terraform-enterprise-hvd)
+* [TFE bootstrap secrets](https://github.com/hashicorp/terraform-aws-terraform-enterprise-hvd/blob/0.5.1/docs/tfe-bootstrap-secrets.md)
+* [Deployment customizations (custom AMI, proxy, private registry, KMS)](https://github.com/hashicorp/terraform-aws-terraform-enterprise-hvd/blob/0.5.1/docs/deployment-customizations.md)
+* [TFE TLS certificate rotation](https://github.com/hashicorp/terraform-aws-terraform-enterprise-hvd/blob/0.5.1/docs/tfe-cert-rotation.md)
+* [TFE version upgrades](https://github.com/hashicorp/terraform-aws-terraform-enterprise-hvd/blob/0.5.1/docs/tfe-version-upgrades.md)
+* [Terraform Enterprise releases](https://developer.hashicorp.com/terraform/enterprise/releases)
+* [Terraform Enterprise operational modes](https://developer.hashicorp.com/terraform/enterprise/flexible-deployments/install/operation-modes)
+* [Create the initial admin user](https://developer.hashicorp.com/terraform/enterprise/deploy/initial-admin-user)
+* [Configure SAML single sign-on](https://developer.hashicorp.com/terraform/enterprise/saml/configuration)
+* [Terraform Enterprise organizations](https://developer.hashicorp.com/terraform/enterprise/users-teams-organizations/organizations)
+* [AWS CLI - configure IAM Identity Center (SSO)](https://docs.aws.amazon.com/cli/latest/userguide/cli-configure-sso.html)
+* [Terraform S3 backend](https://developer.hashicorp.com/terraform/language/backend/s3)
+* [Terraform - protect sensitive data in the state](https://developer.hashicorp.com/terraform/language/state/sensitive-data)
+* [Terraform aws provider](https://registry.terraform.io/providers/hashicorp/aws/latest/docs)
+* [AWS Secrets Manager - create a secret](https://docs.aws.amazon.com/secretsmanager/latest/userguide/create_secret.html)
+<!-- END_TF_DOCS -->
